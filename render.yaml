@@ -3,7 +3,10 @@ services:
     name: platform-text-generator
     runtime: docker
     dockerfilePath: ./Dockerfile
-    plan: starter
+    # Free web services spin down after ~15 minutes idle and take roughly a
+    # minute to wake. Generation already takes two model calls plus searches, so
+    # if the first-request delay becomes annoying, change this to `starter`.
+    plan: free
     region: oregon
     healthCheckPath: /health
     autoDeploy: true

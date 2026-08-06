@@ -185,6 +185,20 @@ Interactive docs at `/api/docs`.
 Render web service, Docker runtime, stateless, health check at `/health`.
 `render.yaml` is a blueprint — connect the repo in Render and it picks it up.
 
+Configured for the **Free** plan. Two consequences worth knowing:
+
+- The service spins down after roughly 15 minutes idle and takes about a minute
+  to wake. The first request after a quiet period will feel broken; it is not.
+  Change `plan` to `starter` in `render.yaml` to keep it warm.
+- Render's proxy closes long-running requests. Hook generation makes two model
+  calls plus concurrent searches, so a slow run can be cut off at the proxy
+  before `OPENROUTER_TIMEOUT` (180s) fires. If you see gateway errors on
+  generation rather than a clean in-app message, lower `OPENROUTER_TIMEOUT` so
+  the app fails first with something actionable.
+
+**User credentials must never be set as Render environment variables.** They are
+supplied per request through the UI and held in memory only.
+
 ```bash
 docker build -t platform-text-generator . && docker run -p 8000:8000 platform-text-generator
 ```
