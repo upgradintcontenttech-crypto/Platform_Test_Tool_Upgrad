@@ -1,0 +1,11 @@
+Compound interest is interest calculated on the initial principal and also on the accumulated interest from previous periods. That single difference is the whole idea, and it is easy to underestimate.
+
+Say you invest one thousand pounds at five percent annual interest. After one year you have one thousand and fifty pounds. In the second year you earn five percent on one thousand and fifty, not on one thousand. You earn fifty-two pounds fifty instead of fifty. The extra two pounds fifty looks trivial. It is not trivial, because it happens again the next year, and the next, and the amount it applies to keeps growing.
+
+Three things drive the outcome. The first is the rate of interest. The second is how often interest is compounded — annually, monthly or daily. Daily compounding at the same headline rate produces slightly more than annual compounding, because interest starts earning interest sooner. The third factor is time, and time is by far the most powerful of the three.
+
+That is why starting early beats contributing more later. Someone who invests two hundred pounds a month from age twenty-five to thirty-five and then stops can end up ahead of someone who invests the same amount every month from thirty-five to sixty-five. The first person contributed for ten years. The second contributed for thirty. The first person's money simply had more time to compound.
+
+The same mechanism runs in reverse when you owe money. Credit card balances compound too, usually monthly and at much higher rates. When you pay only the minimum, most of that payment covers interest, and the remaining balance keeps compounding against you. A balance that feels manageable can take years to clear and cost more in interest than the original purchases.
+
+The practical implication is not complicated. Money you will not need for a long time should start working as early as possible, and expensive compounding debt should be cleared before it has time to grow.
