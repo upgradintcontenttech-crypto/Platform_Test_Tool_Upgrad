@@ -1,249 +1,218 @@
 # AI Platform Text Generator
 
-Turns a video transcript into the platform text that wraps around it — hook,
-connector, topic introduction, video placeholder, video summary and closing
-transition — reviewable, editable, and exportable as a Word document.
+A stateless web app that turns a raw video transcript into a full set of publish-ready platform copy: a hook, a connector, a topic introduction, a video summary (with key takeaways), and a closing transition — optionally grounded with live web research and exportable as a Word (`.docx`) document. Users bring their own OpenRouter and TinyFish API credentials, which are supplied per-request and held only in the browser tab's memory (never persisted server-side).
 
-Bring-your-own-credentials: users supply their own OpenRouter and TinyFish keys
-through the UI. Nothing is stored server-side.
+## Features
 
----
+- **Transcript ingestion** — paste text or upload a file (`/api/transcript/upload`), with server-side validation and size limits.
+- **Transcript analysis** — an LLM pass extracts topic, tone, key points, etc. before any copy is written (`/api/transcript/analyse`, with a `/analyze` US-spelling alias).
+- **Hook generation** — generates multiple scored hook candidates (relevance, curiosity, originality, connector potential, clarity, accuracy, spoiler control), lets the user pick/edit one, regenerate a single hook, or regenerate all.
+- **Optional live research** — hooks can be grounded in real sources via a TinyFish `research_hook` tool call that the model invokes; searches are capped (max 3 per generation, top 6 sources) and failures degrade gracefully to transcript-only hooks with a warning rather than aborting the request.
+- **Full content generation** — once a hook is chosen, generates the connector, topic introduction, video summary (opening/key takeaways/closing) and closing transition in one pass (`/api/content/generate`).
+- **Section-level regeneration** — regenerate or rewrite an individual section with custom instructions without redoing the whole piece (`/api/content/regenerate-section`), with client-side undo history.
+- **Validation & auto-repair** — generated content is validated against rules (e.g. section 21 in the code's internal spec) and can be auto-repaired; a validation report with pass/fail issues is returned to the UI.
+- **Word export** — exports the finished content as a `.docx` file via `python-docx`, with an optional "source" attribution line.
+- **Credential validation** — a dedicated endpoint checks both the OpenRouter key and TinyFish key/project id are valid before generation is allowed.
+- **Security-conscious defaults** — credential values are redacted from logs and error messages, API responses are marked `no-store`, security headers are set, and the SPA static-file server guards against path traversal.
 
-## Quick start
+## Tech Stack
 
 **Backend**
+- Python 3.12, [FastAPI](https://fastapi.tiangolo.com/) 0.115 + [Pydantic](https://docs.pydantic.dev/) 2.10
+- [Uvicorn](https://www.uvicorn.org/) (standard) ASGI server
+- [httpx](https://www.python-httpx.org/) for outbound HTTP calls (OpenRouter, TinyFish)
+- [python-docx](https://python-docx.readthedocs.io/) for `.docx` export
+- `python-multipart` for file-upload parsing
 
+**Frontend**
+- [React 18](https://react.dev/) + [Vite 6](https://vitejs.dev/) (`@vitejs/plugin-react`)
+- [Tailwind CSS 3](https://tailwindcss.com/) + PostCSS/Autoprefixer
+
+**External APIs / integrations**
+- [OpenRouter](https://openrouter.ai/) chat-completions API (configurable model, default `openai/gpt-5.6-luna`), used with tool-calling for both analysis/generation and to trigger research
+- [TinyFish](https://tinyfish.ai/) Search and Fetch APIs (separate hosts, `X-API-Key` auth) for grounding hooks in real sources
+
+**Packaging / deployment**
+- Multi-stage `Dockerfile` (Node 20 Alpine build stage → Python 3.12-slim runtime, serving the built SPA as static files from FastAPI)
+- `render.yaml` — Render.com Blueprint for a single Docker web service (free plan, `/health` health check)
+
+## Architecture
+
+The backend is a single stateless FastAPI service that both serves the built React SPA and exposes a JSON API. No database is used — user credentials and generated content live only in the browser tab and in-request memory. All AI calls go out to OpenRouter; hook research calls go out to TinyFish.
+
+```mermaid
+flowchart TD
+    subgraph Browser["Browser (React SPA)"]
+        UI_Cred[CredentialsPanel]
+        UI_Input[ContentInputPanel]
+        UI_Hooks[HookSelection]
+        UI_Editor[ContentEditor]
+        UI_Preview[ContentPreview]
+        ApiClient[api.js fetch client]
+    end
+
+    UI_Cred --> ApiClient
+    UI_Input --> ApiClient
+    UI_Hooks --> ApiClient
+    UI_Editor --> ApiClient
+    UI_Preview --> ApiClient
+
+    subgraph Backend["FastAPI app (backend/app)"]
+        direction TB
+        Main[main.py\nCORS, error handlers,\nSPA static file serving]
+        R_Cred[routers/credentials.py\nPOST /api/credentials/validate]
+        R_Trans[routers/transcript.py\nPOST /api/transcript/upload, /analyse]
+        R_Hooks[routers/hooks.py\nPOST /api/hooks/generate, /research]
+        R_Content[routers/content.py\nPOST /api/content/generate,\n/regenerate-section]
+        R_Export[routers/export.py\nPOST /api/export/docx]
+
+        S_Transcript[services/transcript.py\nvalidation + file extraction]
+        S_Generation[services/generation.py\nanalysis -> hooks -> content\n-> validate/repair pipeline]
+        S_Validation[services/validation.py\nrule-based content checks]
+        S_OpenRouter[services/openrouter.py\nOpenRouter chat client\n+ tool-calling + JSON repair]
+        S_TinyFish[services/tinyfish.py\nSearch + Fetch client]
+        S_Docx[services/docx_export.py\npython-docx builder]
+
+        Main --> R_Cred & R_Trans & R_Hooks & R_Content & R_Export
+        R_Cred --> S_OpenRouter
+        R_Cred --> S_TinyFish
+        R_Trans --> S_Transcript
+        R_Trans --> S_Generation
+        R_Hooks --> S_Generation
+        R_Content --> S_Generation
+        R_Export --> S_Docx
+        S_Generation --> S_OpenRouter
+        S_Generation -.tool call: research_hook.-> S_TinyFish
+        S_Generation --> S_Validation
+    end
+
+    ApiClient -- "JSON over HTTPS\n(credentials in request body only)" --> Main
+
+    S_OpenRouter -- "chat/completions" --> OpenRouter[(OpenRouter API\nopenai/gpt-5.6-luna)]
+    S_TinyFish -- "GET /search\nPOST /fetch\nX-API-Key" --> TinyFish[(TinyFish Search + Fetch APIs)]
+```
+
+**Request flow (typical session):**
+1. User enters OpenRouter + TinyFish credentials → `POST /api/credentials/validate` checks both.
+2. User pastes/uploads a transcript → `POST /api/transcript/upload` or client-side text → `POST /api/transcript/analyse`.
+3. `POST /api/hooks/generate` asks the model for hook candidates; the model may call the `research_hook` tool, which the backend fulfills via `TinyFishClient` (search top hits, fetch page text, feed back as sources).
+4. User picks/edits a hook → `POST /api/content/generate` produces the full content set, validated by `services/validation.py` and repaired if needed.
+5. User can regenerate individual sections via `POST /api/content/regenerate-section`.
+6. `POST /api/export/docx` builds a downloadable Word document from the final content.
+
+## Project Structure
+
+```
+.
+├── Dockerfile                  # Multi-stage build: Vite frontend -> FastAPI/Python runtime image
+├── render.yaml                 # Render.com deployment blueprint (Docker web service)
+├── backend/
+│   ├── requirements.txt        # Python dependencies
+│   ├── healthcheck.py          # Standalone script used by the Docker HEALTHCHECK
+│   ├── tests/
+│   │   ├── test_smoke.py       # Smoke tests
+│   │   └── sample_transcript.txt
+│   └── app/
+│       ├── main.py             # FastAPI app: middleware, error handlers, SPA static serving
+│       ├── config.py           # Settings loaded from env vars (no user credentials here)
+│       ├── models.py           # Pydantic request/response schemas
+│       ├── prompts.py          # LLM prompt templates for analysis/hooks/content
+│       ├── errors.py           # AppError hierarchy + credential redaction helpers
+│       ├── logging_filters.py  # Log filter to scrub secrets from log output
+│       ├── routers/
+│       │   ├── credentials.py  # POST /api/credentials/validate
+│       │   ├── transcript.py   # POST /api/transcript/upload, /analyse (+ /analyze alias)
+│       │   ├── hooks.py        # POST /api/hooks/generate, /api/hooks/research
+│       │   ├── content.py      # POST /api/content/generate, /regenerate-section
+│       │   └── export.py       # POST /api/export/docx
+│       └── services/
+│           ├── transcript.py   # Transcript validation + file text extraction
+│           ├── generation.py   # Core pipeline: analyse -> hooks (+research) -> content -> validate/repair
+│           ├── validation.py   # Rule-based validation and repair instructions for generated content
+│           ├── openrouter.py   # OpenRouter chat-completions client (tool-calling, JSON repair)
+│           ├── tinyfish.py     # TinyFish Search/Fetch client for hook research
+│           └── docx_export.py  # Builds the exportable .docx from generated content
+└── frontend/
+    ├── index.html               # Vite entry HTML
+    ├── package.json              # npm scripts and dependencies
+    ├── vite.config.js            # Vite config (dev build output to backend/static)
+    ├── tailwind.config.js / postcss.config.js
+    └── src/
+        ├── main.jsx               # React root
+        ├── App.jsx                # Top-level app state and orchestration
+        ├── api.js                 # Fetch-based API client (credentials never persisted client-side)
+        ├── index.css              # Tailwind entry styles
+        └── components/
+            ├── CredentialsPanel.jsx   # OpenRouter/TinyFish credential entry + validation
+            ├── ContentInputPanel.jsx  # Transcript input/upload + generation options
+            ├── HookSelection.jsx      # Hook candidate display, selection, regeneration
+            ├── ContentEditor.jsx      # Editable generated content + section regeneration
+            ├── ContentPreview.jsx     # Read-only preview + export controls
+            └── ui.jsx                 # Shared small UI primitives (e.g. Banner)
+```
+
+## Getting Started
+
+### Prerequisites
+- Python 3.12+
+- Node.js 20+ (Alpine 20 used in the Docker build)
+- An [OpenRouter](https://openrouter.ai/) API key and [TinyFish](https://tinyfish.ai/) API key/project id (obtained by end users at runtime — not needed to run the app itself)
+
+### Backend (FastAPI)
 ```bash
-python -m venv .venv && .venv/Scripts/activate && pip install -r backend/requirements.txt
+cd backend
+python -m venv .venv
+.venv\Scripts\activate        # on Windows; use `source .venv/bin/activate` on macOS/Linux
+pip install -r requirements.txt
+uvicorn app.main:app --reload --port 8000
 ```
 
+### Frontend (React + Vite)
 ```bash
-cd backend && python -m uvicorn app.main:app --reload --port 8000
+cd frontend
+npm install
+npm run dev        # Vite dev server (script from package.json)
+npm run build       # Production build (writes to backend/static per vite.config.js)
+npm run preview     # Preview a production build locally
 ```
+During local development the Vite dev server proxies/serves the SPA separately from the FastAPI API; for a production-like run, build the frontend first so FastAPI can serve it from `backend/static`.
 
-**Frontend** (dev server proxies `/api` to port 8000)
-
+### Docker (full stack, as deployed to Render)
 ```bash
-cd frontend && npm install && npm run dev
+docker build -t platform-text-generator .
+docker run -p 8000:8000 platform-text-generator
 ```
+This runs the two-stage build (`node:20-alpine` builds the frontend, `python:3.12-slim` serves both the API and the built SPA) and exposes the app on port 8000 (`$PORT` is honored at runtime; Render supplies it in production).
 
-For a single-service run, build the frontend into the backend's static directory
-and serve everything from FastAPI:
-
+### Tests
 ```bash
-cd frontend && npm run build && cd ../backend && python -m uvicorn app.main:app --port 8000
+cd backend
+pytest
 ```
+*(Inferred — `backend/tests/test_smoke.py` exists but no test runner script is declared in the manifests; `pytest` is the standard choice for this stack.)*
 
-**Tests** (offline — no network, no credentials)
+## Environment Variables / Configuration
 
-```bash
-cd backend && python tests/test_smoke.py
-```
+All of these are **application-owned** settings read from the environment (see `backend/app/config.py`); end-user OpenRouter/TinyFish credentials are **never** set via environment variables — they are submitted per-request from the UI and held only in memory for that request.
 
----
+| Variable | Default | Purpose |
+|---|---|---|
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | OpenRouter API base URL |
+| `OPENROUTER_MODEL` | `openai/gpt-5.6-luna` | Model slug used for all generation calls |
+| `OPENROUTER_TIMEOUT` | `180` | Request timeout (seconds) for OpenRouter calls |
+| `OPENROUTER_TEMPERATURE` | `0.8` | Sampling temperature |
+| `OPENROUTER_MAX_TOKENS` | `8000` | Max tokens per completion |
+| `APP_PUBLIC_URL` | `https://platform-text-generator.local` | Sent as `HTTP-Referer` to OpenRouter for attribution |
+| `APP_TITLE` | `AI Platform Text Generator` | App title metadata |
+| `TINYFISH_SEARCH_URL` | `https://api.search.tinyfish.ai` | TinyFish Search API host |
+| `TINYFISH_FETCH_URL` | `https://api.fetch.tinyfish.ai` | TinyFish Fetch API host |
+| `TINYFISH_TIMEOUT` | `45` | Request timeout (seconds) for TinyFish calls |
+| `MAX_TRANSCRIPT_CHARS` | `200000` | Max accepted transcript length |
+| `MAX_UPLOAD_BYTES` | `10485760` (10 MB) | Max upload file size |
+| `MAX_IMAGE_BYTES` | `8388608` (8 MB) | Max image size for the optional image feature |
+| `STATIC_DIR` | `static` | Directory the built frontend is served from |
+| `CORS_ORIGINS` | `*` | Comma-separated list of allowed CORS origins |
+| `LOG_LEVEL` | `INFO` | Logging verbosity |
+| `PORT` | `8000` | Port Uvicorn binds to (set by Render at runtime) |
 
-## Credentials
-
-Both are required before generation is enabled.
-
-| Provider | Where to get it | Used for |
-| --- | --- | --- |
-| OpenRouter | [openrouter.ai/keys](https://openrouter.ai/keys) | Content generation and tool calling |
-| TinyFish | [agent.tinyfish.ai/api-keys](https://agent.tinyfish.ai/api-keys) | Optional hook research (Search + Fetch) |
-
-Credentials are sent per request, held in memory for that request only, and
-scrubbed from every log line and error message. They are never written to disk,
-a database, an exported document, or a Render environment variable.
-
----
-
-## Configuration
-
-All application-owned, set as Render environment variables. None of these hold
-user credentials.
-
-| Variable | Default | Notes |
-| --- | --- | --- |
-| `OPENROUTER_MODEL` | `openai/gpt-5.6-luna` | Change if OpenRouter's slug differs from the PRD name |
-| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | |
-| `OPENROUTER_TIMEOUT` | `180` | Seconds |
-| `OPENROUTER_TEMPERATURE` | `0.8` | Analysis and repair steps override this downward |
-| `TINYFISH_SEARCH_URL` | `https://api.search.tinyfish.ai` | `GET`, `X-API-Key` header |
-| `TINYFISH_FETCH_URL` | `https://api.fetch.tinyfish.ai` | `POST`, `X-API-Key` header |
-| `TINYFISH_TIMEOUT` | `45` | Seconds |
-| `MAX_TRANSCRIPT_CHARS` | `200000` | |
-| `MAX_UPLOAD_BYTES` | `10485760` | Transcript uploads |
-| `MAX_IMAGE_BYTES` | `8388608` | |
-| `CORS_ORIGINS` | `*` | Comma-separated when locking down |
-| `LOG_LEVEL` | `INFO` | |
-
----
-
-## How generation works
-
-```
-transcript
-   ↓  POST /api/transcript/analyse
-structured analysis  (main topic, key concepts, tensions, misconceptions, hook directions)
-   ↓  POST /api/hooks/generate
-draft hooks + proposed searches
-   ↳ TinyFish Search → Fetch → extracted source material   (always runs)
-three scored hook candidates, upgraded where research beat the draft
-   ↓  POST /api/content/generate
-connector, topic introduction, video summary, closing transition
-   ↓  validation layer → one automatic repair attempt if it fails
-   ↓  POST /api/export/docx
-.docx with no internal section headings
-```
-
-**Hook scoring** uses the PRD's weighting — relevance 25, curiosity 20,
-originality 15, connector potential 15, clarity 10, accuracy 10, spoiler control
-5. The backend recomputes the weighted total from the per-criterion scores rather
-than trusting the model's arithmetic, and recommends the highest scorer.
-
-**Hooks are generated in two passes.** Research is not left to the model's
-discretion — the search always runs:
-
-1. **Draft.** The model first names the subject in one sentence — at the level of
-   the idea, not the video's examples — then writes four hook angles *about that
-   subject*, and proposes 2–3 searches that could beat them. It self-flags any
-   draft that leans on the transcript, and flagged drafts are dropped before the
-   next pass.
-2. **Search.** Those queries run concurrently through TinyFish. Failures are
-   non-fatal — they surface as a warning and the flow continues.
-3. **Finalise.** The model gets its own drafts plus the source material and
-   rebuilds the three candidates, upgrading a draft only where the research is
-   genuinely more interesting. It is explicitly told not to force a source in
-   just because one came back.
-
-The bar: a surprising fact, a relatable question, or a compelling idea that
-creates curiosity immediately — beginner-readable, with enough substance for a
-graduate-level reader, in 10–30 words. The prompt carries an explicit list of
-boring patterns to avoid (throat-clearing openers, announcing the topic, vague
-stakes), and validation flags stock openers and anything over 45 words.
-
-**The hook sells the subject; it does not recap the video.** The transcript tells
-the model *what* the subject is, but its worked examples, figures, analogies and
-phrasing are treated as off-limits — they belong to the video and should still
-land when the reader gets there. The test the prompt applies: *could someone who
-knows this topic well, but has never seen this video, have written this hook?*
-Enforced downstream too — validation errors when a hook shares a six-word run
-with the transcript, and warns when it reuses one of the transcript's figures
-(spelled-out numbers are normalised, so "five percent" matches "5%").
-
-**Research grounding.** A hook may only carry a quote, statistic or factual claim
-if a result supplied a valid source URL — enforced in the prompt, again when
-parsing candidates (a source without an `http(s)` URL is dropped), and again in
-validation.
-
-**The video summary is one continuous passage.** The opening runs into the
-bullets on a lead-in, the bullets continue that sentence, and the closing picks
-the thread back up mid-thought. The three parts stay separate fields so they can
-be edited and regenerated individually, but they compose into a single piece —
-prose, bullets, prose — rather than three stacked blocks. Validation flags an
-opening that closes itself off, a closing that restarts with "In summary", and a
-closing that merely repeats the opening.
-
----
-
-## Validation layer
-
-Checked on every generation; failures get one automatic repair attempt, after
-which the content is shown with a warning rather than blocked.
-
-Second-person language · prohibited "session" terminology · hook length (10–30
-words) · stock throat-clearing openers · hook independence from the transcript's
-examples and figures · hook source availability · quote
-accuracy · connector sentence count (2–3) · introduction spoiler risk ·
-hook/introduction repetition · summary opening wording · summary cohesion
-(lead-in, no restart, no self-repetition) · takeaway count (3–5) ·
-paragraph-and-bullet balance · transcript grounding · closing availability and
-next-topic sentence · required fields.
-
----
-
-## API
-
-| Endpoint | Purpose |
-| --- | --- |
-| `POST /api/credentials/validate` | Checks both providers in parallel |
-| `POST /api/transcript/upload` | `.txt` `.docx` `.md` `.vtt` `.srt` → cleaned text |
-| `POST /api/transcript/analyse` | Structured transcript analysis |
-| `POST /api/hooks/generate` | Three scored candidates, optional research |
-| `POST /api/hooks/research` | Direct research call |
-| `POST /api/content/generate` | Remaining sections + validation |
-| `POST /api/content/regenerate-section` | Regenerate / shorten / improve one section |
-| `POST /api/export/docx` | Word export |
-| `GET /health` | Render health check |
-
-Interactive docs at `/api/docs`.
-
----
-
-## Deployment
-
-Render web service, Docker runtime, stateless, health check at `/health`.
-`render.yaml` is a blueprint — connect the repo in Render and it picks it up.
-
-Configured for the **Free** plan. Two consequences worth knowing:
-
-- The service spins down after roughly 15 minutes idle and takes about a minute
-  to wake. The first request after a quiet period will feel broken; it is not.
-  Change `plan` to `starter` in `render.yaml` to keep it warm.
-- Render's proxy closes long-running requests. Hook generation makes two model
-  calls plus concurrent searches, so a slow run can be cut off at the proxy
-  before `OPENROUTER_TIMEOUT` (180s) fires. If you see gateway errors on
-  generation rather than a clean in-app message, lower `OPENROUTER_TIMEOUT` so
-  the app fails first with something actionable.
-
-**User credentials must never be set as Render environment variables.** They are
-supplied per request through the UI and held in memory only.
-
-```bash
-docker build -t platform-text-generator . && docker run -p 8000:8000 platform-text-generator
-```
-
-The multi-stage build compiles the React app in Node 20 and copies the static
-bundle into the Python image, so one service serves both.
-
----
-
-## Project layout
-
-```
-backend/
-  app/
-    main.py              FastAPI app, error handlers, static serving
-    config.py            Environment configuration (no user credentials)
-    models.py            Pydantic schemas for the full AI output contract
-    prompts.py           All prompt construction and content rules
-    errors.py            Typed errors + credential redaction
-    logging_filters.py   Last-line-of-defence log scrubbing
-    routers/             One module per endpoint group
-    services/
-      openrouter.py      Chat completions with tool calling
-      tinyfish.py        Search + Fetch research client
-      transcript.py      Upload parsing and cleaning
-      generation.py      Analysis → hooks → content → repair
-      validation.py      Section 16 checks
-      docx_export.py     python-docx rendering
-  tests/test_smoke.py    Offline checks
-frontend/src/
-  App.jsx                Flow orchestration, undo history
-  api.js                 Fetch client
-  components/            Credentials, input, hook cards, editor
-```
-
----
-
-## Notes and limitations
-
-- The OpenRouter model slug is set by `OPENROUTER_MODEL`. If OpenRouter names
-  the model differently, change that variable rather than the code — a wrong
-  slug surfaces as a clear "model not recognised" error.
-- Transcript grounding is a lexical-overlap heuristic, not semantic. It reliably
-  catches a summary about the wrong subject; it will not catch a subtly wrong
-  claim that reuses the transcript's vocabulary. Human review still matters.
-- Image support is placement and rendering only. The MVP does not generate
-  images.
-- Refreshing the page clears credentials by design.
+**Per-request (never stored server-side):** OpenRouter API key, TinyFish API key, TinyFish project id — supplied by the end user via the Credentials panel in the UI and sent in each API request body.
