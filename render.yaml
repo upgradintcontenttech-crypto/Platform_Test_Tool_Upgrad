@@ -28,10 +28,11 @@ services:
         value: "45"
       - key: MAX_TRANSCRIPT_CHARS
         value: "200000"
+      # Sent to OpenRouter as the HTTP-Referer attribution header. Cosmetic —
+      # update it to the real service URL after the first deploy if you like.
+      # Deliberately not a `fromService` self-reference: Render can reject that
+      # as a circular dependency when the blueprint is applied.
       - key: APP_PUBLIC_URL
-        fromService:
-          type: web
-          name: platform-text-generator
-          property: hostport
+        value: https://platform-text-generator.onrender.com
       - key: LOG_LEVEL
         value: INFO
